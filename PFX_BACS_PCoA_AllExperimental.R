@@ -1,7 +1,14 @@
 # Script to perform PCoA ordination using ILR Aitchison distance 
 # on 16S SSU rRNA amplicon sequencing data
-# Analyzing all samples but plotting only selected groups
-# Using black/orange color scheme with different shapes/shades
+# Analyzing all samples but plotting only selected groups first
+# then all experimental groups for: 
+
+# Figure 2
+# Figure S5
+# Table S2
+
+# Code written with the help of Anthropic's Claude LLM
+
 
 setwd("/home/pacifica/R/antarctica/S03/big_experiment/")
 
@@ -46,6 +53,113 @@ cat("Data range - Min:", min(abundance_data), "Max:", max(abundance_data), "\n")
 # First, handle zeros for the ILR transformation
 abundance_replaced <- cmultRepl(abundance_data, label=0, method="CZM")
 # Note: this gets rid of samples without notable abundance, including all the negative controls
+
+# Compare read counts of samples dropped by cmultRepl vs. retained samples
+# Paste/source this AFTER the cmultRepl() step in your PCoA script
+# (needs: count_data, abundance_data, abundance_replaced, metadata)
+
+
+# --- 1. Identify dropped vs. retained samples -------------------------------
+all_samples  <- colnames(count_data)
+kept_samples <- colnames(abundance_replaced)
+dropped      <- setdiff(colnames(abundance_data), kept_samples)
+
+cat("Samples in raw table:      ", length(all_samples), "\n")
+cat("Samples after cmultRepl:   ", length(kept_samples), "\n")
+cat("Dropped by cmultRepl:      ", length(dropped), "\n")
+
+# --- 2. Per-sample summary table ---------------------------------------------
+sample_summary <- tibble(
+  Sample         = all_samples,
+  total_reads    = colSums(count_data),                      # all ESVs
+  reads_filtered = colSums(count_data[esv_means >= 5, ]),    # after ESV mean filter
+  pct_zero       = colMeans(abundance_data == 0) * 100,      # % zero ESVs (post-filter)
+  n_esvs_present = colSums(count_data > 0)
+) %>%
+  mutate(
+    Status = case_when(
+      Sample %in% dropped      ~ "Dropped by cmultRepl",
+      Sample %in% kept_samples ~ "Retained",
+      TRUE                     ~ "Removed earlier"
+    ),
+    Status = factor(Status, levels = c("Retained", "Dropped by cmultRepl", "Removed earlier"))
+  ) %>%
+  left_join(metadata %>% dplyr::select(Sample, Order, Timing, Group), by = "Sample")
+
+# --- 3. Numeric summary by status --------------------------------------------
+status_stats <- sample_summary %>%
+  group_by(Status) %>%
+  summarise(
+    n            = n(),
+    min_reads    = min(total_reads),
+    median_reads = median(total_reads),
+    mean_reads   = round(mean(total_reads), 1),
+    max_reads    = max(total_reads),
+    median_pct_zero = round(median(pct_zero), 1),
+    .groups = "drop"
+  )
+print(status_stats)
+
+# Which groups lost samples?
+cat("\nDropped samples by group:\n")
+print(sample_summary %>% filter(Status == "Dropped by cmultRepl") %>% count(Group))
+
+# Wilcoxon test (retained vs dropped), only if both groups exist
+if (length(dropped) > 0 && length(kept_samples) > 0) {
+  wt <- wilcox.test(total_reads ~ Status,
+                    data = filter(sample_summary, Status != "Removed earlier"))
+  cat("\nWilcoxon rank-sum test of total reads, retained vs dropped: p =",
+      signif(wt$p.value, 3), "\n")
+}
+
+# --- 4. Plots -----------------------------------------------------------------
+status_colors <- c("Retained" = "#4D4D4D",
+                   "Dropped by cmultRepl" = "#D55E00",
+                   "Removed earlier" = "#0072B2")
+
+# (a) Boxplot + jittered points of total reads (log10 scale)
+p_box <- ggplot(sample_summary, aes(x = Status, y = total_reads + 1, color = Status)) +
+  geom_boxplot(outlier.shape = NA, fill = NA, linewidth = 0.7) +
+  geom_jitter(width = 0.15, size = 2, alpha = 0.7) +
+  scale_y_log10(labels = scales::comma) +
+  scale_color_manual(values = status_colors) +
+  labs(x = NULL, y = "Total reads per sample (log10)",
+       title = "Read depth: dropped vs. retained samples") +
+  theme_minimal() +
+  theme(legend.position = "none", axis.title = element_text(face = "bold"))
+
+# (b) Rank plot: every sample ordered by depth, colored by status
+p_rank <- sample_summary %>%
+  arrange(total_reads) %>%
+  mutate(rank = row_number()) %>%
+  ggplot(aes(x = rank, y = total_reads + 1, color = Status)) +
+  geom_point(size = 2, alpha = 0.8) +
+  scale_y_log10(labels = scales::comma) +
+  scale_color_manual(values = status_colors) +
+  labs(x = "Sample rank (lowest to highest depth)",
+       y = "Total reads (log10)", color = NULL,
+       title = "Sample read depth, ranked") +
+  theme_minimal() +
+  theme(axis.title = element_text(face = "bold"))
+
+# (c) Reads vs. % zero ESVs: shows why samples got dropped
+p_zero <- ggplot(sample_summary, aes(x = total_reads + 1, y = pct_zero, color = Status)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  geom_hline(yintercept = 80, linetype = 2, color = "gray40") +  # cmultRepl z.warning = 0.8
+  scale_x_log10(labels = scales::comma) +
+  scale_color_manual(values = status_colors) +
+  labs(x = "Total reads (log10)", y = "% zero ESVs after ESV filter",
+       color = NULL, title = "Zero proportion vs. read depth") +
+  theme_minimal() +
+  theme(axis.title = element_text(face = "bold"))
+
+print(p_box); print(p_rank); print(p_zero)
+
+# --- 5. Save ------------------------------------------------------------------
+ggsave("dropped_samples_boxplot.pdf", p_box,  width = 5, height = 5)
+ggsave("dropped_samples_rankplot.pdf", p_rank, width = 7, height = 5)
+ggsave("dropped_samples_zero_vs_depth.pdf", p_zero, width = 7, height = 5)
+write_csv(sample_summary, "sample_read_summary_by_status.csv")
 
 # REMEMBER: IF samples are columns, margin = 2, if samples are ROWS, margin = 1
 
@@ -422,7 +536,8 @@ pcoa_all_plot <- ggplot() +
                  color = Group),
              shape = 1,
              size = 5,
-             stroke = 1.5) +
+             stroke = 1.5,       # Thicker border
+             show.legend = FALSE) +   # <- keeps centroids out of the legend
   scale_color_manual(values = all_colors, labels = all_group_labels, breaks = ordered_levels) +
   scale_shape_manual(values = all_shapes, labels = all_group_labels, breaks = ordered_levels) +
   scale_fill_manual(values = all_colors, labels = all_group_labels, breaks = ordered_levels) +
@@ -463,12 +578,18 @@ print(pcoa_all_plot)
 
 # Save the comprehensive PCoA plot
 ggsave(
-  "FigS2_PCoA_all_experimental_groups.pdf", 
+  "FigS5_PCoA_all_experimental_groups.pdf", 
   pcoa_all_plot, 
   width = 9,
   height = 8
 )
-
+# Save the comprehensive PCoA plot
+ggsave(
+  "FigS5_PCoA_all_experimental_groups.png", 
+  pcoa_all_plot, 
+  width = 9,
+  height = 8
+)
 
 # ==========================================
 # PERMANOVA ANALYSIS SECTION
@@ -548,3 +669,253 @@ pairwise_results <- pairwise_results %>%
          F_statistic = round(F_statistic,2),
          p_adjusted = round(p_adjusted,4)) 
 write_csv(pairwise_results, "pairwise_permanova_fdr.csv")
+
+
+# ==========================================
+# HOMOGENEITY OF MULTIVARIATE DISPERSIONS (betadisper)
+# ==========================================
+# PERMANOVA assumes that within-group dispersion (spread) is similar across
+# groups. If dispersions differ, a significant PERMANOVA may reflect differences
+# in spread rather than (or in addition to) differences in location (centroids).
+# betadisper (Anderson 2006, PERMDISP2) computes each sample's distance to its
+# group's centroid/median in PCoA space, and permutest tests whether those
+# distances differ among groups.
+#
+# Notes:
+#  - type = "median" (vegan default) uses the spatial median, which is robust to
+#    outliers. Use type = "centroid" to match PERMANOVA's centroid-based test.
+#  - bias.adjust = TRUE corrects for small/unequal group sizes.
+#  - Aitchison (Euclidean on ILR) distances are Euclidean, so there are no
+#    negative eigenvalues and no correction is needed.
+
+cat("\n=== TEST OF HOMOGENEITY OF MULTIVARIATE DISPERSIONS (betadisper) ===\n")
+
+disp_type <- "median"   # or "centroid"
+
+# Grouping factor in the same order as the distance matrix
+# (permanova_metadata was already matched to labels(aitchison_dist) above)
+disp_groups_raw <- factor(permanova_metadata$Group,
+                          levels = ordered_levels[ordered_levels %in% permanova_metadata$Group])
+
+# Drop samples with no group (NA). betadisper keeps them as NA distances, but
+# permutest's internal lm() drops them, which causes:
+#   "Error in qr.resid(mod.Q, x$distances): 'qr' and 'y' must have the same number of rows"
+keep_disp <- !is.na(disp_groups_raw)
+if (any(!keep_disp)) {
+  cat("Dropping", sum(!keep_disp), "sample(s) with no Group from betadisper:\n")
+  print(labels(aitchison_dist)[!keep_disp])
+}
+disp_dist   <- as.dist(as.matrix(aitchison_dist)[keep_disp, keep_disp])
+disp_groups <- droplevels(disp_groups_raw[keep_disp])
+
+# Also drop groups with only one sample (no dispersion can be estimated)
+grp_n <- table(disp_groups)
+if (any(grp_n < 2)) {
+  small_grps <- names(grp_n)[grp_n < 2]
+  cat("Dropping single-sample group(s) from betadisper:", paste(small_grps, collapse = ", "), "\n")
+  keep2       <- !(disp_groups %in% small_grps)
+  disp_dist   <- as.dist(as.matrix(disp_dist)[keep2, keep2])
+  disp_groups <- droplevels(disp_groups[keep2])
+}
+cat("Samples used in betadisper:", attr(disp_dist, "Size"), "\n")
+
+# --- 1. Overall test across all groups ---------------------------------------
+bd_all <- betadisper(disp_dist, group = disp_groups,
+                     type = disp_type, bias.adjust = TRUE)
+print(bd_all)
+
+# Parametric ANOVA on distances to group median (for reference)
+cat("\nParametric ANOVA on distances to group", disp_type, ":\n")
+bd_anova <- anova(bd_all)
+print(bd_anova)
+
+# Permutation test (preferred; does not assume normality of distances)
+cat("\nPermutation test for homogeneity of dispersions:\n")
+set.seed(1523)
+bd_perm <- permutest(bd_all, permutations = 999)
+print(bd_perm)
+
+# Tukey HSD on dispersions (parametric post hoc, for reference)
+bd_tukey <- TukeyHSD(bd_all)
+bd_tukey_df <- as.data.frame(bd_tukey$group) %>%
+  rownames_to_column("Comparison") %>%
+  rename(p_adj_Tukey = `p adj`)
+
+# Compact report of the overall result
+bd_F  <- bd_perm$tab$F[1]
+bd_df1 <- bd_perm$tab$Df[1]
+bd_df2 <- bd_perm$tab$Df[2]
+bd_p  <- bd_perm$tab$`Pr(>F)`[1]
+perm_F  <- permanova_all$F[1]
+perm_R2 <- permanova_all$R2[1]
+perm_p  <- permanova_all$`Pr(>F)`[1]
+
+cat("\n--- Summary ---\n")
+cat(sprintf("PERMANOVA (location):          F = %.2f, R2 = %.3f, p = %.3f\n",
+            perm_F, perm_R2, perm_p))
+cat(sprintf("betadisper (dispersion):       F(%d, %d) = %.2f, p = %.3f (%d permutations)\n",
+            bd_df1, bd_df2, bd_F, bd_p, 999))
+if (bd_p < 0.05) {
+  cat("Dispersions are HETEROGENEOUS among groups (p < 0.05).\n",
+      "The PERMANOVA result may partly reflect differences in within-group spread;\n",
+      "interpret group differences with caution and check the ordination and pairwise results.\n")
+} else {
+  cat("Dispersions are HOMOGENEOUS among groups (p >= 0.05).\n",
+      "The homogeneity assumption of PERMANOVA is met, so significant PERMANOVA results\n",
+      "can be attributed to differences in group location (centroids).\n")
+}
+
+# Per-group dispersion summary
+disp_df <- data.frame(
+  Sample   = labels(disp_dist),
+  Group    = bd_all$group,
+  Distance = as.numeric(bd_all$distances)
+)
+
+disp_summary <- disp_df %>%
+  group_by(Group) %>%
+  summarise(
+    n               = n(),
+    mean_distance   = round(mean(Distance), 3),
+    median_distance = round(median(Distance), 3),
+    sd_distance     = round(sd(Distance), 3),
+    .groups = "drop"
+  )
+cat("\nDistance to group", disp_type, "by group:\n")
+print(disp_summary, n = Inf)
+
+# Overall results table
+bd_overall_table <- data.frame(
+  Test        = c("PERMANOVA (adonis2)", "betadisper permutest", "betadisper ANOVA"),
+  Df_groups   = c(permanova_all$Df[1], bd_df1, bd_anova$Df[1]),
+  Df_residual = c(permanova_all$Df[2], bd_df2, bd_anova$Df[2]),
+  F_statistic = round(c(perm_F, bd_F, bd_anova$`F value`[1]), 3),
+  R2          = c(round(perm_R2, 3), NA, NA),
+  p_value     = c(perm_p, bd_p, signif(bd_anova$`Pr(>F)`[1], 3))
+)
+
+write_csv(bd_overall_table, "betadisper_overall_tests.csv")
+write_csv(disp_summary, "betadisper_group_dispersion.csv")
+write_csv(disp_df, "betadisper_sample_distances.csv")
+write_csv(bd_tukey_df, "betadisper_tukeyHSD.csv")
+
+# --- 2. Pairwise dispersion tests (same pairs as pairwise PERMANOVA) ----------
+cat("\nPerforming pairwise betadisper tests...\n")
+
+pairwise_disp <- data.frame(
+  Group1 = character(),
+  Group2 = character(),
+  disp_Group1 = numeric(),
+  disp_Group2 = numeric(),
+  disp_F = numeric(),
+  disp_p_value = numeric(),
+  stringsAsFactors = FALSE
+)
+
+for (i in seq_along(group_combinations)) {
+  group_pair <- group_combinations[[i]]
+  
+  pair_metadata <- metadata_plot %>%
+    filter(Group %in% group_pair, Sample %in% labels(aitchison_dist))
+  
+  pair_groups <- factor(pair_metadata$Group, levels = group_pair)
+  
+  # Need at least 2 samples per group to estimate dispersion
+  if (any(table(pair_groups) < 2)) {
+    cat("Skipping", paste(group_pair, collapse = " vs "),
+        "- fewer than 2 samples in a group\n")
+    next
+  }
+  
+  pair_samples <- pair_metadata$Sample
+  pair_dist <- as.dist(as.matrix(aitchison_dist)[pair_samples, pair_samples])
+  
+  pair_bd <- betadisper(pair_dist, group = pair_groups,
+                        type = disp_type, bias.adjust = TRUE)
+  set.seed(1523)
+  pair_pt <- permutest(pair_bd, permutations = 999)
+  
+  disp_means <- tapply(pair_bd$distances, pair_bd$group, mean)
+  
+  pairwise_disp <- rbind(pairwise_disp, data.frame(
+    Group1 = group_pair[1],
+    Group2 = group_pair[2],
+    disp_Group1 = disp_means[[group_pair[1]]],
+    disp_Group2 = disp_means[[group_pair[2]]],
+    disp_F = pair_pt$tab$F[1],
+    disp_p_value = pair_pt$tab$`Pr(>F)`[1]
+  ))
+}
+
+# FDR correction for the pairwise dispersion tests
+pairwise_disp$disp_p_adjusted <- p.adjust(pairwise_disp$disp_p_value, method = "fdr")
+
+# Combine pairwise PERMANOVA and betadisper results side by side
+pairwise_combined <- pairwise_results %>%
+  left_join(pairwise_disp, by = c("Group1", "Group2")) %>%
+  mutate(
+    disp_Group1     = round(disp_Group1, 3),
+    disp_Group2     = round(disp_Group2, 3),
+    disp_F          = round(disp_F, 2),
+    disp_p_adjusted = round(disp_p_adjusted, 4),
+    Interpretation = case_when(
+      is.na(disp_p_adjusted)                        ~ "Dispersion not tested",
+      p_adjusted <  0.05 & disp_p_adjusted >= 0.05  ~ "Location difference (dispersions homogeneous)",
+      p_adjusted <  0.05 & disp_p_adjusted <  0.05  ~ "Significant, but dispersions differ: location effect uncertain",
+      p_adjusted >= 0.05 & disp_p_adjusted <  0.05  ~ "Dispersion difference only",
+      TRUE                                          ~ "No significant difference"
+    )
+  )
+
+cat("\nPairwise PERMANOVA + betadisper results (FDR-adjusted):\n")
+print(pairwise_combined)
+
+cat("\nInterpretation counts across pairwise comparisons:\n")
+print(table(pairwise_combined$Interpretation))
+
+write_csv(pairwise_combined, "pairwise_permanova_betadisper_fdr.csv")
+
+# --- 3. Plots -------------------------------------------------------------------
+# (a) Boxplot of distances to group median/centroid
+disp_colors <- all_colors[levels(disp_groups)]
+
+p_disp_box <- ggplot(disp_df, aes(x = Group, y = Distance, color = Group)) +
+  geom_boxplot(outlier.shape = NA, fill = NA, linewidth = 0.7) +
+  geom_jitter(width = 0.15, size = 2, alpha = 0.7) +
+  scale_color_manual(values = disp_colors) +
+  labs(
+    x = "Sample Group",
+    y = paste("Distance to group", disp_type, "(Aitchison)"),
+    title = "Multivariate dispersion by group (betadisper)",
+    subtitle = sprintf("Permutation test: F(%d, %d) = %.2f, p = %.3f",
+                       bd_df1, bd_df2, bd_F, bd_p)
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    axis.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+print(p_disp_box)
+ggsave("betadisper_distances_boxplot.pdf", p_disp_box, width = 8, height = 5)
+ggsave("betadisper_distances_boxplot.png", p_disp_box, width = 8, height = 5)
+
+# (b) vegan's built-in betadisper ordination (samples linked to group medians)
+pdf("betadisper_ordination.pdf", width = 8, height = 7)
+plot(bd_all, hull = FALSE, ellipse = TRUE, label.cex = 0.6,
+     col = disp_colors,
+     main = "betadisper: distances to group medians",
+     sub = "")
+dev.off()
+
+cat("\nbetadisper results written to:\n",
+    " betadisper_overall_tests.csv\n",
+    " betadisper_group_dispersion.csv\n",
+    " betadisper_sample_distances.csv\n",
+    " betadisper_tukeyHSD.csv\n",
+    " pairwise_permanova_betadisper_fdr.csv\n",
+    " betadisper_distances_boxplot.pdf/.png\n",
+    " betadisper_ordination.pdf\n")

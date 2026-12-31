@@ -1,7 +1,10 @@
 # Script to perform PCoA ordination using ILR Aitchison distance 
 # on 16S SSU rRNA amplicon sequencing data
-# Analyzing all samples but plotting only selected groups
-# Using black/orange color scheme with different shapes/shades
+# with rarefaction to compare PERMANOVA results for 
+
+# Table S2.1
+
+# Code written with the help of Anthropic's Claude LLM
 
 setwd("/home/pacifica/R/antarctica/S03/big_experiment/")
 
@@ -422,7 +425,8 @@ pcoa_all_plot <- ggplot() +
                  color = Group),
              shape = 1,
              size = 5,
-             stroke = 1.5) +
+             stroke = 1.5,       # Thicker border
+             show.legend = FALSE) +   # <- keeps centroids out of the legend) +
   scale_color_manual(values = all_colors, labels = all_group_labels, breaks = ordered_levels) +
   scale_shape_manual(values = all_shapes, labels = all_group_labels, breaks = ordered_levels) +
   scale_fill_manual(values = all_colors, labels = all_group_labels, breaks = ordered_levels) +
@@ -463,7 +467,7 @@ print(pcoa_all_plot)
 
 # Save the comprehensive PCoA plot
 ggsave(
-  "FigS2_PCoA_all_experimental_groups.pdf", 
+  "FigS5_PCoA_all_experimental_groups.png", 
   pcoa_all_plot, 
   width = 9,
   height = 8
@@ -548,6 +552,259 @@ pairwise_results <- pairwise_results %>%
          F_statistic = round(F_statistic,2),
          p_adjusted = round(p_adjusted,4)) 
 write_csv(pairwise_results, "pairwise_permanova_fdr.csv")
+
+
+# ==========================================
+# HOMOGENEITY OF MULTIVARIATE DISPERSIONS (betadisper)
+# ==========================================
+# PERMANOVA assumes that within-group dispersion (spread) is similar across
+# groups. If dispersions differ, a significant PERMANOVA may reflect differences
+# in spread rather than (or in addition to) differences in location (centroids).
+# betadisper (Anderson 2006, PERMDISP2) computes each sample's distance to its
+# group's median/centroid in PCoA space; permutest tests whether those distances
+# differ among groups.
+#
+# Notes:
+#  - type = "median" (vegan default) uses the spatial median, robust to outliers.
+#    Use type = "centroid" to match PERMANOVA's centroid-based test exactly.
+#  - bias.adjust = TRUE corrects for small/unequal group sizes.
+#  - Aitchison (Euclidean on ILR) distances are Euclidean, so there are no
+#    negative eigenvalues to correct.
+#  - Samples with no Group (NA) and single-sample groups are dropped first;
+#    NA groups otherwise cause permutest to fail with
+#    "'qr' and 'y' must have the same number of rows".
+#
+# The function below is run on both the unrarefied data (here) and the
+# rarefied data (section R6b), and the two are compared in section R8.
+
+disp_type <- "median"   # or "centroid"
+
+run_betadisper <- function(dist_obj,          # full distance matrix
+                           meta_matched,      # metadata matched to labels(dist_obj)
+                           meta_pairs,        # metadata used for pairwise tests
+                           group_pairs,       # list of group pairs (from combn)
+                           pairwise_perm,     # pairwise PERMANOVA results table
+                           permanova_overall, # overall adonis2 result
+                           level_order,       # group order for plots/tables
+                           group_colors,      # named color vector
+                           label,             # e.g. "Unrarefied"
+                           file_suffix,       # e.g. "" or "_rarefied"
+                           type = "median",
+                           n_perm = 999,
+                           seed = 1523) {
+  
+  cat("\n=== BETADISPER: HOMOGENEITY OF DISPERSIONS (", label, ") ===\n", sep = "")
+  
+  # --- Clean grouping factor ---------------------------------------------------
+  grp_raw <- factor(meta_matched$Group,
+                    levels = level_order[level_order %in% meta_matched$Group])
+  keep <- !is.na(grp_raw)
+  if (any(!keep)) {
+    cat("Dropping", sum(!keep), "sample(s) with no Group:\n")
+    print(labels(dist_obj)[!keep])
+  }
+  d   <- as.dist(as.matrix(dist_obj)[keep, keep])
+  grp <- droplevels(grp_raw[keep])
+  
+  grp_n <- table(grp)
+  if (any(grp_n < 2)) {
+    small <- names(grp_n)[grp_n < 2]
+    cat("Dropping single-sample group(s):", paste(small, collapse = ", "), "\n")
+    keep2 <- !(grp %in% small)
+    d     <- as.dist(as.matrix(d)[keep2, keep2])
+    grp   <- droplevels(grp[keep2])
+  }
+  cat("Samples used in betadisper:", attr(d, "Size"),
+      "| Groups:", nlevels(grp), "\n")
+  
+  # --- 1. Overall test ---------------------------------------------------------
+  bd <- betadisper(d, group = grp, type = type, bias.adjust = TRUE)
+  print(bd)
+  
+  cat("\nParametric ANOVA on distances to group", type, ":\n")
+  bd_anova <- anova(bd)
+  print(bd_anova)
+  
+  cat("\nPermutation test for homogeneity of dispersions:\n")
+  set.seed(seed)
+  bd_perm <- permutest(bd, permutations = n_perm)
+  print(bd_perm)
+  
+  bd_tukey_df <- as.data.frame(TukeyHSD(bd)$group) %>%
+    rownames_to_column("Comparison") %>%
+    rename(p_adj_Tukey = `p adj`)
+  
+  bd_F   <- bd_perm$tab$F[1]
+  bd_df1 <- bd_perm$tab$Df[1]
+  bd_df2 <- bd_perm$tab$Df[2]
+  bd_p   <- bd_perm$tab$`Pr(>F)`[1]
+  
+  cat("\n--- Summary (", label, ") ---\n", sep = "")
+  cat(sprintf("PERMANOVA (location):    F = %.2f, R2 = %.3f, p = %.3f\n",
+              permanova_overall$F[1], permanova_overall$R2[1],
+              permanova_overall$`Pr(>F)`[1]))
+  cat(sprintf("betadisper (dispersion): F(%d, %d) = %.2f, p = %.3f (%d permutations)\n",
+              as.integer(bd_df1), as.integer(bd_df2), bd_F, bd_p, n_perm))
+  if (bd_p < 0.05) {
+    cat("Dispersions are HETEROGENEOUS among groups (p < 0.05).\n",
+        "The PERMANOVA result may partly reflect differences in within-group spread;\n",
+        "interpret group differences with caution and check the pairwise results.\n")
+  } else {
+    cat("Dispersions are HOMOGENEOUS among groups (p >= 0.05).\n",
+        "The PERMANOVA homogeneity assumption is met, so significant PERMANOVA results\n",
+        "can be attributed to differences in group location (centroids).\n")
+  }
+  
+  # Per-sample and per-group dispersion
+  disp_df <- data.frame(
+    Sample   = labels(d),
+    Group    = bd$group,
+    Distance = as.numeric(bd$distances)
+  )
+  disp_summary <- disp_df %>%
+    group_by(Group) %>%
+    summarise(
+      n               = n(),
+      mean_distance   = round(mean(Distance), 3),
+      median_distance = round(median(Distance), 3),
+      sd_distance     = round(sd(Distance), 3),
+      .groups = "drop"
+    )
+  cat("\nDistance to group", type, "by group:\n")
+  print(disp_summary, n = Inf)
+  
+  overall_table <- data.frame(
+    Dataset     = label,
+    Test        = c("PERMANOVA (adonis2)", "betadisper permutest", "betadisper ANOVA"),
+    Df_groups   = c(permanova_overall$Df[1], bd_df1, bd_anova$Df[1]),
+    Df_residual = c(permanova_overall$Df[2], bd_df2, bd_anova$Df[2]),
+    F_statistic = round(c(permanova_overall$F[1], bd_F, bd_anova$`F value`[1]), 3),
+    R2          = c(round(permanova_overall$R2[1], 3), NA, NA),
+    p_value     = c(permanova_overall$`Pr(>F)`[1], bd_p,
+                    signif(bd_anova$`Pr(>F)`[1], 3))
+  )
+  
+  # --- 2. Pairwise dispersion tests (same pairs as pairwise PERMANOVA) --------
+  cat("\nPerforming pairwise betadisper tests (", label, ")...\n", sep = "")
+  pairwise_disp <- data.frame(
+    Group1 = character(), Group2 = character(),
+    disp_Group1 = numeric(), disp_Group2 = numeric(),
+    disp_F = numeric(), disp_p_value = numeric(),
+    stringsAsFactors = FALSE
+  )
+  
+  for (i in seq_along(group_pairs)) {
+    group_pair <- group_pairs[[i]]
+    pm <- meta_pairs %>%
+      filter(Group %in% group_pair, Sample %in% labels(dist_obj))
+    pg <- factor(pm$Group, levels = group_pair)
+    
+    if (any(table(pg) < 2)) {
+      cat("Skipping", paste(group_pair, collapse = " vs "),
+          "- fewer than 2 samples in a group\n")
+      next
+    }
+    
+    pd  <- as.dist(as.matrix(dist_obj)[pm$Sample, pm$Sample])
+    pbd <- betadisper(pd, group = pg, type = type, bias.adjust = TRUE)
+    set.seed(seed)
+    ppt <- permutest(pbd, permutations = n_perm)
+    dm  <- tapply(pbd$distances, pbd$group, mean)
+    
+    pairwise_disp <- rbind(pairwise_disp, data.frame(
+      Group1 = group_pair[1],
+      Group2 = group_pair[2],
+      disp_Group1  = dm[[group_pair[1]]],
+      disp_Group2  = dm[[group_pair[2]]],
+      disp_F       = ppt$tab$F[1],
+      disp_p_value = ppt$tab$`Pr(>F)`[1]
+    ))
+  }
+  
+  pairwise_disp$disp_p_adjusted <- p.adjust(pairwise_disp$disp_p_value, method = "fdr")
+  
+  pairwise_combined <- pairwise_perm %>%
+    left_join(pairwise_disp, by = c("Group1", "Group2")) %>%
+    mutate(
+      disp_Group1     = round(disp_Group1, 3),
+      disp_Group2     = round(disp_Group2, 3),
+      disp_F          = round(disp_F, 2),
+      disp_p_adjusted = round(disp_p_adjusted, 4),
+      Interpretation = case_when(
+        is.na(disp_p_adjusted)                       ~ "Dispersion not tested",
+        p_adjusted <  0.05 & disp_p_adjusted >= 0.05 ~ "Location difference (dispersions homogeneous)",
+        p_adjusted <  0.05 & disp_p_adjusted <  0.05 ~ "Significant, but dispersions differ: location effect uncertain",
+        p_adjusted >= 0.05 & disp_p_adjusted <  0.05 ~ "Dispersion difference only",
+        TRUE                                         ~ "No significant difference"
+      )
+    )
+  
+  cat("\nPairwise PERMANOVA + betadisper results (FDR-adjusted, ", label, "):\n", sep = "")
+  print(pairwise_combined)
+  cat("\nInterpretation counts:\n")
+  print(table(pairwise_combined$Interpretation))
+  
+  # --- 3. Plots ----------------------------------------------------------------
+  disp_colors <- group_colors[levels(grp)]
+  
+  p_box <- ggplot(disp_df, aes(x = Group, y = Distance, color = Group)) +
+    geom_boxplot(outlier.shape = NA, fill = NA, linewidth = 0.7) +
+    geom_jitter(width = 0.15, size = 2, alpha = 0.7) +
+    scale_color_manual(values = disp_colors) +
+    labs(
+      x = "Sample Group",
+      y = paste("Distance to group", type, "(Aitchison)"),
+      title = paste0("Multivariate dispersion by group (betadisper, ", label, ")"),
+      subtitle = sprintf("Permutation test: F(%d, %d) = %.2f, p = %.3f",
+                         as.integer(bd_df1), as.integer(bd_df2), bd_F, bd_p)
+    ) +
+    theme_minimal() +
+    theme(
+      legend.position = "none",
+      axis.title = element_text(face = "bold"),
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      plot.title = element_text(hjust = 0.5, face = "bold"),
+      plot.subtitle = element_text(hjust = 0.5)
+    )
+  print(p_box)
+  ggsave(paste0("betadisper_distances_boxplot", file_suffix, ".pdf"), p_box, width = 8, height = 5)
+  ggsave(paste0("betadisper_distances_boxplot", file_suffix, ".png"), p_box, width = 8, height = 5)
+  
+  pdf(paste0("betadisper_ordination", file_suffix, ".pdf"), width = 8, height = 7)
+  plot(bd, hull = FALSE, ellipse = TRUE, label.cex = 0.6, col = disp_colors,
+       main = paste0("betadisper: distances to group ", type, "s (", label, ")"),
+       sub = "")
+  dev.off()
+  
+  # --- 4. Write tables ---------------------------------------------------------
+  write_csv(overall_table,     paste0("betadisper_overall_tests", file_suffix, ".csv"))
+  write_csv(disp_summary,      paste0("betadisper_group_dispersion", file_suffix, ".csv"))
+  write_csv(disp_df,           paste0("betadisper_sample_distances", file_suffix, ".csv"))
+  write_csv(bd_tukey_df,       paste0("betadisper_tukeyHSD", file_suffix, ".csv"))
+  write_csv(pairwise_combined, paste0("pairwise_permanova_betadisper", file_suffix, "_fdr.csv"))
+  cat("\nbetadisper output files written with suffix '", file_suffix, "'\n", sep = "")
+  
+  invisible(list(
+    bd = bd, perm = bd_perm, anova = bd_anova, tukey = bd_tukey_df,
+    overall = overall_table, group_summary = disp_summary,
+    sample_distances = disp_df, pairwise = pairwise_combined, plot = p_box
+  ))
+}
+
+# Run on the unrarefied data
+bd_unrar <- run_betadisper(
+  dist_obj          = aitchison_dist,
+  meta_matched      = permanova_metadata,
+  meta_pairs        = metadata_plot,
+  group_pairs       = group_combinations,
+  pairwise_perm     = pairwise_results,
+  permanova_overall = permanova_all,
+  level_order       = ordered_levels,
+  group_colors      = all_colors,
+  label             = "Unrarefied",
+  file_suffix       = "",
+  type              = disp_type
+)
 
 
 # =============================================================================
@@ -801,7 +1058,8 @@ pcoa_all_plot_rare <- ggplot() +
              size = 3, alpha = 0.8) +
   geom_point(data = group_centroids_all_rare,
              aes(x = centroid_x, y = centroid_y, color = Group),
-             shape = 1, size = 5, stroke = 1.5) +
+             shape = 1, size = 5, stroke = 1.5,       # Thicker border
+             show.legend = FALSE) +   # <- keeps centroids out of the legend
   scale_color_manual(values = all_colors_rare, labels = all_group_labels_rare,
                      breaks = ordered_levels_rare) +
   scale_shape_manual(values = all_shapes_rare, labels = all_group_labels_rare,
@@ -839,7 +1097,7 @@ if (n_groups_rare > 8) {
 
 print(pcoa_all_plot_rare)
 ggsave(
-  "pcoa_rarefied_all_experimental_groups.pdf",
+  "pcoa_rarefied_all_experimental_groups.png",
   pcoa_all_plot_rare, width = 9, height = 8
 )
 
@@ -881,22 +1139,22 @@ pairwise_results_rare <- data.frame(
 for (i in seq_along(group_combinations_rare)) {
   group_pair <- group_combinations_rare[[i]]
   pair_metadata <- metadata_plot_rare %>% filter(Group %in% group_pair)
-
+  
   if (nrow(pair_metadata) < 4) {
     cat("Skipping", paste(group_pair, collapse = " vs "),
         "- insufficient samples\n")
     next
   }
-
+  
   pair_samples  <- pair_metadata$Sample
   pair_dist_r   <- as.dist(as.matrix(aitchison_dist_rare)[pair_samples, pair_samples])
-
+  
   set.seed(1523)
   pair_result_r <- adonis2(pair_dist_r ~ Group,
-                            data         = pair_metadata,
-                            permutations = 999,
-                            method       = "euclidean")
-
+                           data         = pair_metadata,
+                           permutations = 999,
+                           method       = "euclidean")
+  
   pairwise_results_rare <- rbind(pairwise_results_rare, data.frame(
     Group1      = group_pair[1],
     Group2      = group_pair[2],
@@ -916,6 +1174,24 @@ pairwise_results_rare <- pairwise_results_rare %>%
 
 write_csv(pairwise_results_rare, "pairwise_permanova_rarefied_fdr.csv")
 cat("Wrote pairwise_permanova_rarefied_fdr.csv\n")
+
+# -----------------------------------------------------------------------------
+# R6b. BETADISPER ON RAREFIED DATA
+# -----------------------------------------------------------------------------
+
+bd_rar <- run_betadisper(
+  dist_obj          = aitchison_dist_rare,
+  meta_matched      = permanova_metadata_rare,
+  meta_pairs        = metadata_plot_rare,
+  group_pairs       = group_combinations_rare,
+  pairwise_perm     = pairwise_results_rare,
+  permanova_overall = permanova_all_rare,
+  level_order       = ordered_levels_rare,
+  group_colors      = all_colors_rare,
+  label             = "Rarefied",
+  file_suffix       = "_rarefied",
+  type              = disp_type
+)
 
 # -----------------------------------------------------------------------------
 # R7. COMPARISON SUMMARY: UNRAREFIED vs RAREFIED
@@ -957,12 +1233,12 @@ cat("\n--- Pairwise PERMANOVA significance comparison ---\n")
 pw_unrar <- pairwise_results %>%
   mutate(.key = paste(pmin(Group1, Group2), pmax(Group1, Group2), sep = " | ")) %>%
   dplyr::select(.key, R2_unrar = R2, F_unrar = F_statistic,
-         p_unrar = p_value, padj_unrar = p_adjusted)
+                p_unrar = p_value, padj_unrar = p_adjusted)
 
 pw_rar <- pairwise_results_rare %>%
   mutate(.key = paste(pmin(Group1, Group2), pmax(Group1, Group2), sep = " | ")) %>%
   dplyr::select(.key, R2_rar = R2, F_rar = F_statistic,
-         p_rar = p_value, padj_rar = p_adjusted)
+                p_rar = p_value, padj_rar = p_adjusted)
 
 pw_comparison <- full_join(pw_unrar, pw_rar, by = ".key") %>%
   rename(Pair = .key) %>%
@@ -984,17 +1260,17 @@ print(table(pw_comparison$Status))
 cat("\nPairs that LOST significance after rarefaction:\n")
 lost  <- pw_comparison %>% filter(Status == "Lost significance after rarefaction")
 if (nrow(lost)  > 0) print(lost  %>% select(Pair, padj_unrar, padj_rar, Status),
-                            row.names = FALSE) else cat("  (none)\n")
+                           row.names = FALSE) else cat("  (none)\n")
 
 cat("\nPairs that GAINED significance after rarefaction:\n")
 gained <- pw_comparison %>% filter(Status == "Gained significance after rarefaction")
 if (nrow(gained) > 0) print(gained %>% select(Pair, padj_unrar, padj_rar, Status),
-                             row.names = FALSE) else cat("  (none)\n")
+                            row.names = FALSE) else cat("  (none)\n")
 
 cat("\nPairs significant in BOTH datasets:\n")
 both  <- pw_comparison %>% filter(Status == "Significant in both")
 if (nrow(both)  > 0) print(both  %>% dplyr::select(Pair, padj_unrar, padj_rar, R2_unrar, R2_rar),
-                            row.names = FALSE) else cat("  (none)\n")
+                           row.names = FALSE) else cat("  (none)\n")
 
 # --- R2 shift for pairs significant in both ---
 if (nrow(both) > 0) {
@@ -1026,6 +1302,67 @@ cat("Wrote comparison_overall_permanova_unrarefied_vs_rarefied.csv\n")
 write_csv(pw_comparison,
           "comparison_pairwise_permanova_unrarefied_vs_rarefied.csv")
 cat("Wrote comparison_pairwise_permanova_unrarefied_vs_rarefied.csv\n")
+
+# -----------------------------------------------------------------------------
+# R8. BETADISPER COMPARISON: UNRAREFIED vs RAREFIED
+# -----------------------------------------------------------------------------
+
+cat("\n--- betadisper (homogeneity of dispersions) ---\n")
+
+overall_disp_comparison <- data.frame(
+  Dataset     = c("Unrarefied", "Rarefied"),
+  PERMANOVA_F = c(round(permanova_all$F[1], 2), round(permanova_all_rare$F[1], 2)),
+  PERMANOVA_p = c(permanova_all$`Pr(>F)`[1], permanova_all_rare$`Pr(>F)`[1]),
+  disp_F      = c(round(bd_unrar$perm$tab$F[1], 2), round(bd_rar$perm$tab$F[1], 2)),
+  disp_p      = c(bd_unrar$perm$tab$`Pr(>F)`[1], bd_rar$perm$tab$`Pr(>F)`[1])
+) %>%
+  mutate(Dispersions = ifelse(disp_p < 0.05, "Heterogeneous", "Homogeneous"))
+print(overall_disp_comparison, row.names = FALSE)
+
+# Per-group mean distance to median, side by side
+group_disp_comparison <- full_join(
+  bd_unrar$group_summary %>%
+    mutate(Group = as.character(Group)) %>%
+    dplyr::select(Group, n_unrar = n, mean_dist_unrar = mean_distance),
+  bd_rar$group_summary %>%
+    mutate(Group = as.character(Group)) %>%
+    dplyr::select(Group, n_rar = n, mean_dist_rar = mean_distance),
+  by = "Group"
+)
+cat("\nMean distance to group", disp_type, "by group:\n")
+print(group_disp_comparison, n = Inf)
+
+# Pairwise interpretation (PERMANOVA + betadisper), side by side
+pw_disp_unrar <- bd_unrar$pairwise %>%
+  mutate(.key = paste(pmin(Group1, Group2), pmax(Group1, Group2), sep = " | ")) %>%
+  dplyr::select(.key, padj_unrar = p_adjusted,
+                disp_padj_unrar = disp_p_adjusted, Interp_unrar = Interpretation)
+
+pw_disp_rar <- bd_rar$pairwise %>%
+  mutate(.key = paste(pmin(Group1, Group2), pmax(Group1, Group2), sep = " | ")) %>%
+  dplyr::select(.key, padj_rar = p_adjusted,
+                disp_padj_rar = disp_p_adjusted, Interp_rar = Interpretation)
+
+pw_disp_comparison <- full_join(pw_disp_unrar, pw_disp_rar, by = ".key") %>%
+  rename(Pair = .key) %>%
+  mutate(Interpretation_changed = !is.na(Interp_unrar) & !is.na(Interp_rar) &
+           Interp_unrar != Interp_rar)
+
+cat("\nPairs whose PERMANOVA/betadisper interpretation changed after rarefaction:\n")
+changed <- pw_disp_comparison %>% filter(Interpretation_changed)
+if (nrow(changed) > 0) {
+  print(changed %>% dplyr::select(Pair, Interp_unrar, Interp_rar), row.names = FALSE)
+} else {
+  cat("  (none)\n")
+}
+
+write_csv(overall_disp_comparison,
+          "comparison_overall_betadisper_unrarefied_vs_rarefied.csv")
+write_csv(group_disp_comparison,
+          "comparison_group_dispersion_unrarefied_vs_rarefied.csv")
+write_csv(pw_disp_comparison,
+          "comparison_pairwise_betadisper_unrarefied_vs_rarefied.csv")
+cat("Wrote betadisper comparison CSVs\n")
 
 cat("\n=============================================================\n")
 cat("  END OF RAREFACTION SECTION\n")

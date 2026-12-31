@@ -1,5 +1,14 @@
 # Script to plot relative abundance of pre-defined ESVs of interest
 # across treatment groups/timepoints from 16S SSU rRNA amplicon sequencing data
+# to create figures
+# Figure 3
+# Figure S2
+# Figure S7
+# Figure S9
+# Figure S10
+
+# Code written with the help of Anthropic's Claude LLM
+
 setwd("/home/pacifica/R/antarctica/S03/big_experiment/")
 
 # Load required libraries

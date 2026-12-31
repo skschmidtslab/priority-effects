@@ -1,3 +1,10 @@
+# A script to compare richness and evenness in 16S SSU
+# with and without rarefaction to create the following: 
+# Figure S8
+# Table S3
+
+# Code written with the help of Anthropic's Claude LLM
+
 # =============================================================================
 # Alpha Diversity Analysis: Richness & Evenness
 # Factors: Order, Timing, Order x Timing interaction

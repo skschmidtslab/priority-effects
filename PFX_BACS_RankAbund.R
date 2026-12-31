@@ -1,7 +1,9 @@
 # Script to plot rank abundance of the top 10 most abundant ESVs
-# from 16S SSU rRNA amplicon sequencing data
+# from 16S SSU rRNA amplicon sequencing data for 
 
-# Script written with the assistance of Claude Sonnet 4 LLM by Anthropic.
+# Figure S3
+
+# Code written with the help of Anthropic's Claude LLM
 
 setwd("/home/pacifica/R/antarctica/S03/big_experiment/")
 

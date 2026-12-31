@@ -1,5 +1,5 @@
 # A script to analyze differential abundance of ESVs in treatments of 
-# the Antarctic field priority effects experiment
+# the Antarctic field priority effects experiment to create Figure S4
 
 # Script coded with the help of Anthropic's Claude Sonnet 4 LLM
 
